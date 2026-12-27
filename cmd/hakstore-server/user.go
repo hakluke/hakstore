@@ -3,6 +3,7 @@ package main
 import (
 	"encoding/json"
 	"net/http"
+	"sync"
 
 	"github.com/gorilla/mux"
 	uuid "github.com/satori/go.uuid"
@@ -18,16 +19,26 @@ type User struct {
 
 // Define authentication middleware struct
 type authenticationMiddleware struct {
+	mu       sync.RWMutex
 	keyUsers map[string]string
 }
+
+// amw holds API keys in memory for request authentication.
+var amw authenticationMiddleware
 
 // Get all of the users out of the database and store them in memory for fast access on every request
 func (amw *authenticationMiddleware) Populate() {
 	var users []User
 	db.Find(&users)
+
+	keys := make(map[string]string, len(users))
 	for _, user := range users {
-		amw.keyUsers[user.Key.String()] = user.ID
+		keys[user.Key.String()] = user.ID
 	}
+
+	amw.mu.Lock()
+	amw.keyUsers = keys
+	amw.mu.Unlock()
 }
 
 // Middleware function, which will be called for each request
@@ -36,7 +47,10 @@ func (amw *authenticationMiddleware) Middleware(next http.Handler) http.Handler 
 		key := r.Header.Get("X-API-Key")
 
 		// if the user exists, continue the HTTP serve, otherwise return a 403
-		if _, found := amw.keyUsers[key]; found { // If I need to get the actual user at any point, it's the _ that is returned here
+		amw.mu.RLock()
+		_, found := amw.keyUsers[key] // If I need to get the actual user at any point, it's the _ that is returned here
+		amw.mu.RUnlock()
+		if found {
 			// Pass down the request to the next middleware (or final handler)
 			next.ServeHTTP(w, r)
 		} else {
@@ -76,6 +90,7 @@ func createUsers(w http.ResponseWriter, r *http.Request) {
 	var users []User
 	_ = json.NewDecoder(r.Body).Decode(&users)
 	db.Create(&users)
+	amw.Populate()
 	json.NewEncoder(w).Encode(users)
 }
 
@@ -91,6 +106,7 @@ func deleteUser(w http.ResponseWriter, r *http.Request) {
 	var user User
 	db.Where("ID = ?", id).Find(&user)
 	db.Unscoped().Delete(&user)
+	amw.Populate()
 	var users []User
 	db.Find(&users)
 	json.NewEncoder(w).Encode(users)
