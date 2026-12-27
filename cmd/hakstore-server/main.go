@@ -109,22 +109,17 @@ func main() {
 		panic("Failed to connect database")
 	}
 
-	// Start authentication middleware
-	keyUsers := make(map[string]string) // initialise an empty map
-	amw := authenticationMiddleware{}
-	amw.keyUsers = keyUsers
-	amw.Populate() // populate keyusers map with actual api keys from DB
-	r.Use(amw.Middleware)
-
-	// Migrate the schema
-	db.AutoMigrate(&Platform{}, &Program{}, &RootDomain{}, &Subdomain{}, &IP{}, &User{}, &Vuln{})
-
-	// If no users exist yet, create the first one!
-	var user User
-	user.ID = "admin"
-	db.FirstOrCreate(&user)
+	// Migrate the schema and create the admin user before loading API keys.
+	// Populate() reads users from the database, so it must run after this.
+	user := initSchemaAndAdmin()
 	fmt.Println("Your admin API Key is", user.Key)
 	fmt.Println("Keep it secret, keep it safe.")
+
+	// Start authentication middleware
+	if err := amw.Populate(); err != nil { // populate keyusers map with actual api keys from DB
+		fmt.Println("Error loading API keys:", err)
+	}
+	r.Use(amw.Middleware)
 
 	// Populate the database with some test data
 	//seedDB()
@@ -140,6 +135,17 @@ func main() {
 	fmt.Println("Starting web server on port " + fmt.Sprint(*portPtr))
 	log.Fatal(http.ListenAndServe(":"+fmt.Sprint(*portPtr), r))
 
+}
+
+// initSchemaAndAdmin migrates the database and ensures the admin user exists.
+func initSchemaAndAdmin() User {
+	db.AutoMigrate(&Platform{}, &Program{}, &RootDomain{}, &Subdomain{}, &IP{}, &User{}, &Vuln{})
+
+	// If no users exist yet, create the first one!
+	var user User
+	user.ID = "admin"
+	db.FirstOrCreate(&user)
+	return user
 }
 
 // Reads environment variables into the config struct (for docker)
