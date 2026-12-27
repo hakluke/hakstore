@@ -3,9 +3,11 @@ package main
 import (
 	"bytes"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"sync"
 	"testing"
 
 	"github.com/gorilla/mux"
@@ -21,7 +23,9 @@ func TestAdminKeyWorksOnFirstRun(t *testing.T) {
 		t.Fatal("expected admin user to receive an API key on first run")
 	}
 
-	amw.Populate()
+	if err := amw.Populate(); err != nil {
+		t.Fatalf("populate admin key: %v", err)
+	}
 
 	if status := requestStatus(t, user.Key.String()); status != http.StatusOK {
 		t.Fatalf("admin key on first run: got status %d, want %d", status, http.StatusOK)
@@ -35,7 +39,9 @@ func TestCreatedAndDeletedUsersUpdateAuthWithoutRestart(t *testing.T) {
 	setupTestDB(t)
 
 	admin := initSchemaAndAdmin()
-	amw.Populate()
+	if err := amw.Populate(); err != nil {
+		t.Fatalf("populate admin key: %v", err)
+	}
 
 	body, err := json.Marshal([]User{{ID: "scanner"}})
 	if err != nil {
@@ -71,12 +77,111 @@ func TestCreatedAndDeletedUsersUpdateAuthWithoutRestart(t *testing.T) {
 	}
 }
 
+func TestPopulateKeepsCacheOnDBError(t *testing.T) {
+	setupTestDB(t)
+
+	admin := initSchemaAndAdmin()
+	if err := amw.Populate(); err != nil {
+		t.Fatalf("populate admin key: %v", err)
+	}
+
+	sqlDB, err := db.DB()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := sqlDB.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := amw.Populate(); err == nil {
+		t.Fatal("expected Populate to return the database read error")
+	}
+	if status := requestStatus(t, admin.Key.String()); status != http.StatusOK {
+		t.Fatalf("admin key after failed refresh: got status %d, want %d", status, http.StatusOK)
+	}
+}
+
+func TestConcurrentUserChangesKeepAuthCacheInSync(t *testing.T) {
+	setupTestDB(t)
+
+	admin := initSchemaAndAdmin()
+	if err := amw.Populate(); err != nil {
+		t.Fatalf("populate admin key: %v", err)
+	}
+
+	const n = 20
+	keys := make([]string, n)
+	var wg sync.WaitGroup
+	for i := 0; i < n; i++ {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			body, err := json.Marshal([]User{{ID: fmt.Sprintf("user-%d", i)}})
+			if err != nil {
+				t.Errorf("marshal user-%d: %v", i, err)
+				return
+			}
+			req := httptest.NewRequest(http.MethodPost, "/api/users", bytes.NewReader(body))
+			rec := httptest.NewRecorder()
+			createUsers(rec, req)
+
+			var created []User
+			if err := json.Unmarshal(rec.Body.Bytes(), &created); err != nil {
+				t.Errorf("decode created user-%d: %v", i, err)
+				return
+			}
+			if len(created) != 1 {
+				t.Errorf("expected one created user-%d, got %#v", i, created)
+				return
+			}
+			keys[i] = created[0].Key.String()
+		}(i)
+	}
+	wg.Wait()
+
+	for i, key := range keys {
+		if key == "" {
+			t.Fatalf("user-%d was not created", i)
+		}
+		if status := requestStatus(t, key); status != http.StatusOK {
+			t.Fatalf("created user-%d key: got status %d, want %d", i, status, http.StatusOK)
+		}
+	}
+
+	wg = sync.WaitGroup{}
+	for i := 0; i < n; i++ {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			req := httptest.NewRequest(http.MethodDelete, "/api/users/"+fmt.Sprintf("user-%d", i), nil)
+			req = mux.SetURLVars(req, map[string]string{"id": fmt.Sprintf("user-%d", i)})
+			deleteUser(httptest.NewRecorder(), req)
+		}(i)
+	}
+	wg.Wait()
+
+	for i, key := range keys {
+		if status := requestStatus(t, key); status != http.StatusForbidden {
+			t.Fatalf("deleted user-%d key: got status %d, want %d", i, status, http.StatusForbidden)
+		}
+	}
+	if status := requestStatus(t, admin.Key.String()); status != http.StatusOK {
+		t.Fatalf("admin key after concurrent deletes: got status %d, want %d", status, http.StatusOK)
+	}
+}
+
 func setupTestDB(t *testing.T) {
 	t.Helper()
 
 	dsn := os.Getenv("HAKSTORE_TEST_DSN")
 	if dsn == "" {
 		dsn = "host=localhost user=postgres password=passw0rd dbname=hakstore_test port=5432 sslmode=disable timezone=UTC"
+	}
+
+	if db != nil {
+		if sqlDB, err := db.DB(); err == nil {
+			_ = sqlDB.Close()
+		}
 	}
 
 	var err error

@@ -116,7 +116,9 @@ func main() {
 	fmt.Println("Keep it secret, keep it safe.")
 
 	// Start authentication middleware
-	amw.Populate() // populate keyusers map with actual api keys from DB
+	if err := amw.Populate(); err != nil { // populate keyusers map with actual api keys from DB
+		fmt.Println("Error loading API keys:", err)
+	}
 	r.Use(amw.Middleware)
 
 	// Populate the database with some test data

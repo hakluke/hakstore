@@ -2,6 +2,7 @@ package main
 
 import (
 	"encoding/json"
+	"log"
 	"net/http"
 	"sync"
 
@@ -27,18 +28,29 @@ type authenticationMiddleware struct {
 var amw authenticationMiddleware
 
 // Get all of the users out of the database and store them in memory for fast access on every request
-func (amw *authenticationMiddleware) Populate() {
+func (amw *authenticationMiddleware) Populate() error {
+	// Hold the lock across the database read and cache swap so overlapping
+	// refreshes cannot replace a newer snapshot with an older one.
+	amw.mu.Lock()
+	defer amw.mu.Unlock()
+
 	var users []User
-	db.Find(&users)
+	if err := db.Find(&users).Error; err != nil {
+		return err
+	}
 
 	keys := make(map[string]string, len(users))
 	for _, user := range users {
 		keys[user.Key.String()] = user.ID
 	}
-
-	amw.mu.Lock()
 	amw.keyUsers = keys
-	amw.mu.Unlock()
+	return nil
+}
+
+func refreshAPIKeys() {
+	if err := amw.Populate(); err != nil {
+		log.Println("failed to refresh API keys:", err)
+	}
 }
 
 // Middleware function, which will be called for each request
@@ -90,7 +102,7 @@ func createUsers(w http.ResponseWriter, r *http.Request) {
 	var users []User
 	_ = json.NewDecoder(r.Body).Decode(&users)
 	db.Create(&users)
-	amw.Populate()
+	refreshAPIKeys()
 	json.NewEncoder(w).Encode(users)
 }
 
@@ -106,7 +118,7 @@ func deleteUser(w http.ResponseWriter, r *http.Request) {
 	var user User
 	db.Where("ID = ?", id).Find(&user)
 	db.Unscoped().Delete(&user)
-	amw.Populate()
+	refreshAPIKeys()
 	var users []User
 	db.Find(&users)
 	json.NewEncoder(w).Encode(users)
